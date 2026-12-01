@@ -45,8 +45,17 @@ Targets: `all` (default), a name, a room, a kind (`bulbs`, `strips`, `floor lamp
 
 Govee lights without LAN Control (many strips, like the H617A) are controlled over Bluetooth from the Mac, through
 **Govee Bluetooth.app**, which `mac/build.sh` builds. macOS asks once whether it may use Bluetooth: allow it. After
-that they show up in `list` (`strip 1 ... over Bluetooth`) and work everywhere the other lights do: the CLI, the
-menu bar, the phone page, Shortcuts, MCP, and Govee's scenes, which go over Bluetooth with no API key.
+that they show up in `list` and work everywhere the other lights do: the CLI, the menu bar, the phone page,
+Shortcuts, MCP, and Govee's scenes, which go over Bluetooth with no API key. No network access is needed.
+
+The Mac hears every Govee light in Bluetooth range, a neighbor's or a coworker's too, so a Bluetooth light takes no
+commands until you claim it. `list` shows the unclaimed ones by their Bluetooth name (`Govee_H6076_6159`); claim yours
+by the end of that name, which the Govee Home app also shows:
+
+```bash
+python3 govee/govee_lan.py claim 6159     # now "floor lamp 1"
+python3 govee/govee_lan.py unclaim "floor lamp 1"
+```
 
 - Power, brightness, color and scenes. White temperature is sent as the nearest RGB color.
 - Power and brightness are read back to confirm a change; color can't be.
@@ -56,9 +65,12 @@ menu bar, the phone page, Shortcuts, MCP, and Govee's scenes, which go over Blue
 - A light takes one Bluetooth connection at a time: while the Govee app on a phone is connected to it, commands
   from the Mac can't get in.
 - Wi-Fi lights advertise over Bluetooth too. Ones already reached over the network are skipped.
+- Newer models (the H6076 floor lamp, the H6022 table lamp) take only encrypted commands and ignore plain ones. The
+  Bluetooth app sets up Govee's "v1" encryption on each connection when the light asks for it. Lights on Govee's
+  newer "v2" encryption get a plain error for now.
 
-Packet format: see `govee/govee_ble.py`. Tested on an H617A; other Bluetooth models may need a different color
-command (send a PR).
+Packet format: see `govee/govee_ble.py`; encryption: `mac/GoveeBluetooth.swift`. Tested on an H617A and an H6076;
+other Bluetooth models may need a different color command (send a PR).
 
 ## Follow Spotify
 

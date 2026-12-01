@@ -552,8 +552,11 @@ class Bluetooth(Base):
     """Bluetooth-only lights, through a stand-in for the Govee Bluetooth app."""
 
     registry = {"04:CB:5C:E7:53:6C:EA:44": {"ip": "10.0.0.5", "sku": "H6008"},
-                "40EBDD3C-6650-1DE7-6F17-E9B5EE13C871": {"sku": "H617A", "bluetooth": True}}
+                "40EBDD3C-6650-1DE7-6F17-E9B5EE13C871": {"sku": "H617A", "bluetooth": True, "claimed": True},
+                "6AB19CDF-B34F-C749-8E05-7AABDC0096E9": {"sku": "H6022", "bluetooth": True,
+                                                         "ble_name": "Govee_H6022_4330"}}
     STRIP = "40EBDD3C-6650-1DE7-6F17-E9B5EE13C871"
+    NEIGHBOR = "6AB19CDF-B34F-C749-8E05-7AABDC0096E9"
 
     def setUp(self):
         super().setUp()
@@ -643,6 +646,39 @@ class Bluetooth(Base):
         self.assertEqual((strip.label, govee_lan.where(strip)), ("strip 1", "over Bluetooth"))
         self.assertEqual(govee_lan.describe({"onOff": 1, "brightness": 40}), "on, 40%")
         self.assertEqual(govee_lan.resolve("strips", lights), [strip])
+
+    def test_unclaimed_lights_take_no_commands(self):
+        lights = govee_lan.known_lights()
+        self.assertNotIn(self.NEIGHBOR, [light.device for light in govee_lan.resolve("all", lights)])
+        with self.assertRaises(govee_lan.GoveeError):
+            govee_lan.resolve("table lamps", lights)
+        lines = govee_lan._unclaimed_lines()
+        self.assertIn("Govee_H6022_4330 (H6022 table lamp", lines[1])
+
+    def test_claim_and_unclaim(self):
+        self.assertEqual(govee_lan.claim_light("4330"), "Claimed Govee_H6022_4330 (H6022): it's table lamp 1 now.")
+        self.assertEqual(govee_lan._unclaimed(), [])
+        lamp = govee_lan.resolve("table lamp 1", govee_lan.known_lights())[0]
+        self.assertEqual((lamp.device, lamp.bluetooth), (self.NEIGHBOR, True))
+        self.assertIn("takes no more commands", govee_lan.unclaim_light("table lamp 1"))
+        self.assertNotIn(self.NEIGHBOR, [light.device for light in govee_lan.known_lights()])
+        with self.assertRaises(govee_lan.GoveeError):
+            govee_lan.unclaim_light("bulb 1")  # a network light
+
+    def test_claim_picks_exactly_one(self):
+        for name in ("Govee_H6022_4330", "h6022_4330", "H6022", self.NEIGHBOR.lower()):
+            registry = govee_lan._read_registry()
+            registry[self.NEIGHBOR].pop("claimed", None)
+            govee_lan._write_registry(registry)
+            self.assertIn("table lamp 1", govee_lan.claim_light(name))
+        with self.assertRaisesRegex(govee_lan.GoveeError, "no unclaimed light"):
+            govee_lan.claim_light("9999")
+        registry = govee_lan._read_registry()
+        registry[self.NEIGHBOR].pop("claimed")
+        registry["OTHER"] = {"sku": "H6022", "bluetooth": True, "ble_name": "Govee_H6022_1111"}
+        govee_lan._write_registry(registry)
+        with self.assertRaisesRegex(govee_lan.GoveeError, "matches 2"):
+            govee_lan.claim_light("H6022")
 
     def test_set_over_bluetooth(self):
         text = govee_lan.set_lights("strip 1", color="blue", brightness=40)

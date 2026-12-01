@@ -9,7 +9,8 @@ mac/Govee Bluetooth.app (built by mac/build.sh). This module builds Govee's 20-b
     aa 01 / aa 04                          ask for power / brightness; the light answers aa 01 <0|1>, aa 04 <n>
 
 Each packet is padded to 19 bytes and ends with the XOR of those bytes. Scenes use the same a3 / 33 05 04 packets
-that Govee's LAN "ptReal" command carries (see govee_scenes.lan_packets). Tested on an H617A, 2026-11-09.
+that Govee's LAN "ptReal" command carries (see govee_scenes.lan_packets). Tested on an H617A, 2026-11-09, and an
+H6076, 2026-12-01. Lights that want encryption (the H6076) get these packets encrypted by the Bluetooth app.
 
 Bluetooth reaches only lights in range of this Mac, and a light takes one connection at a time: while the Govee app
 on a phone is connected to it, commands from here can't get in.

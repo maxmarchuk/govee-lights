@@ -414,10 +414,16 @@ def _write_registry(registry: dict) -> None:
     os.replace(tmp, LIGHTS_FILE)
 
 
+def _mine(entry: dict) -> bool:
+    """Network lights are; Bluetooth lights once claimed. The Mac hears every Govee light in Bluetooth range, a
+    neighbor's too, and those must never take commands from here."""
+    return not entry.get("bluetooth") or bool(entry.get("claimed"))
+
+
 def _labelled(registry: dict) -> list[Light]:
     lights = [Light(device, entry.get("sku", "?"), entry.get("ip", ""), entry.get("name", ""), entry.get("room", ""),
                     bluetooth=bool(entry.get("bluetooth")))
-              for device, entry in registry.items()]
+              for device, entry in registry.items() if _mine(entry)]
     lights.sort(key=lambda light: (light.kind, light.device))
     counts: dict[str, int] = {}
     for light in lights:
@@ -655,16 +661,66 @@ NO_LIGHTS = "No Govee lights answered. Check that LAN Control is on for each lig
 
 def list_lights() -> str:
     lights = known_lights(rescan=True)
+    nearby = _unclaimed_lines()
     if not lights:
-        return NO_LIGHTS + "".join("\n" + line for line in _not_on_the_network([]))
+        head = "None of the Govee lights heard here are claimed yet." if nearby else NO_LIGHTS
+        return "\n".join([head] + _not_on_the_network([]) + nearby)
     states = status(lights)
     lines = [f"{len(lights)} lights:"]
     for light in lights:
         room = f" ({light.room})" if light.room else ""
         lines.append(f"- {light.label}{room}: {describe(states.get(light.device, {}))}"
                      f"  [{light.sku} {where(light)}, id {light.device}]")
-    lines += _not_on_the_network(lights)
+    lines += _not_on_the_network(lights) + nearby
     return "\n".join(lines)
+
+
+def _unclaimed() -> list[tuple[str, dict]]:
+    return sorted(((device, entry) for device, entry in _read_registry().items() if not _mine(entry)),
+                  key=lambda item: item[1].get("ble_name") or item[0])
+
+
+def _unclaimed_lines() -> list[str]:
+    nearby = _unclaimed()
+    if not nearby:
+        return []
+    return [f"Heard over Bluetooth, but not controlled until claimed ({len(nearby)}):"] + [
+        f"- {entry.get('ble_name') or device} ({entry.get('sku', '?')} {kind_of(entry.get('sku', ''))}, id {device})"
+        for device, entry in nearby] + [
+        "Claim yours: python3 govee/govee_lan.py claim <the last four characters of its name>"]
+
+
+def claim_light(target: str) -> str:
+    """Let commands reach a Bluetooth light heard nearby. Picked by its Bluetooth name (Govee_H6076_6159), the end
+    of that name (6159), its model if only one is unclaimed, or its id."""
+    wanted = str(target or "").strip().lower()
+    hits = []
+    for device, entry in _unclaimed():
+        name = entry.get("ble_name", "")
+        parsed = govee_ble.parse_name(name) or ("", "")
+        if wanted and wanted in {device.lower(), name.lower(), parsed[1].lower(), entry.get("sku", "").lower(),
+                                 f"{parsed[0]}_{parsed[1]}".lower()}:
+            hits.append((device, entry))
+    if len(hits) != 1:
+        nearby = ", ".join(entry.get("ble_name") or device for device, entry in _unclaimed()) or "none (run list)"
+        problem = f'"{target}" matches {len(hits)} unclaimed lights' if hits else f'no unclaimed light called "{target}"'
+        raise GoveeError(f"{problem}. Unclaimed: {nearby}")
+    device, _entry = hits[0]
+    registry = _read_registry()
+    registry[device]["claimed"] = True
+    _write_registry(registry)
+    light = next(light for light in _labelled(registry) if light.device == device)
+    return f"Claimed {registry[device].get('ble_name') or device} ({light.sku}): it's {light.label} now."
+
+
+def unclaim_light(target: str) -> str:
+    light = _one(target)
+    if not light.bluetooth:
+        raise GoveeError(f"{light.label} is on the network, not Bluetooth; only Bluetooth lights are claimed")
+    registry = _read_registry()
+    registry[light.device].pop("claimed", None)
+    _write_registry(registry)
+    return f"{light.label} takes no more commands from here. Claim it again with: claim {light.device}"
 
 
 def _not_on_the_network(lights: list[Light]) -> list[str]:
@@ -748,7 +804,7 @@ def doctor(seconds: float = 3.0) -> str:
     known = _read_registry()
     lines.append(f"Lights remembered: {len(known)}" + "".join(
         f"\n  {entry.get('sku', '?')} {'over Bluetooth' if entry.get('bluetooth') else 'at ' + str(entry.get('ip'))}"
-        f" (id {device})" for device, entry in known.items()))
+        f" (id {device}){'' if _mine(entry) else ', not claimed'}" for device, entry in known.items()))
     lines.append(f"Networks the scan goes out on: {', '.join(local_addresses()) or 'none found (the default one)'}")
     if manual_addresses():
         lines.append(f"Asked directly (GOVEE_LIGHT_IPS): {', '.join(manual_addresses())}")
@@ -815,6 +871,10 @@ def main(argv=None) -> int:
     p.add_argument("target")
     p.add_argument("name")
     p.add_argument("--room", default="")
+    p = sub.add_parser("claim", help="let commands reach a Bluetooth light heard nearby (they don't until claimed)")
+    p.add_argument("target", help="its Bluetooth name, like Govee_H6076_6159, or the end of it, like 6159")
+    p = sub.add_parser("unclaim", help="stop commands reaching a Bluetooth light")
+    p.add_argument("target")
     args = parser.parse_args(argv)
     try:
         if args.command == "list":
@@ -825,6 +885,10 @@ def main(argv=None) -> int:
             print(set_lights(args.target, args.power, args.brightness, args.color, args.temperature))
         elif args.command == "blink":
             print(identify_light(args.target))
+        elif args.command == "claim":
+            print(claim_light(args.target))
+        elif args.command == "unclaim":
+            print(unclaim_light(args.target))
         else:
             print(name_light(args.target, args.name, args.room))
     except GoveeError as e:

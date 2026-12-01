@@ -10,12 +10,121 @@
 // code. So every line goes to that file, ending with "exit <code>" and, on failure, "error <reason>". Codes: 0 done,
 // 2 bad arguments, 3 Bluetooth off or not allowed, 4 light not found, 5 couldn't connect or write. Without --out it
 // prints to the terminal instead.
+import CommonCrypto
 import CoreBluetooth
 import Foundation
 
 let service = CBUUID(string: "00010203-0405-0607-0809-0A0B0C0D1910")
 let writeChar = CBUUID(string: "00010203-0405-0607-0809-0A0B0C0D2B11")
 let notifyChar = CBUUID(string: "00010203-0405-0607-0809-0A0B0C0D2B10")
+let markerChar = CBUUID(string: "00010203-0405-0607-0809-0A0B0C0D2B12")
+
+// MARK: - Encryption
+
+// Newer lights (the H6076 floor lamp, the H6022 table lamp) take only encrypted packets and drop plain ones without a
+// word. Govee's "v1" scheme: a two-step handshake under a key that every Govee app shares gives a session key. Then
+// each 20-byte packet, both ways, is AES-ECB for its first 16 bytes and RC4 for the last 4. A light asks for it in
+// byte 1 of its marker characteristic (2B12), or in bit 0x40 of its advertised maker data. "v2" (AES-GCM) isn't done.
+// From github.com/teh-hippo/ha-govee-led-ble (MIT). Tested on an H6076, 2026-12-01.
+let sharedKey = Data("MakingLifeSmarte".utf8)
+
+func crypt(_ operation: Int, _ algorithm: Int, _ options: Int, _ key: Data, _ input: Data) -> Data {
+    let data = Data(input)
+    var out = Data(count: data.count + 16)
+    var moved = 0
+    let capacity = out.count
+    let status = out.withUnsafeMutableBytes { o in
+        key.withUnsafeBytes { k in
+            data.withUnsafeBytes { d in
+                CCCrypt(CCOperation(operation), CCAlgorithm(algorithm), CCOptions(options), k.baseAddress, key.count,
+                        nil, d.baseAddress, data.count, o.baseAddress, capacity, &moved)
+            }
+        }
+    }
+    return status == kCCSuccess ? Data(out.prefix(moved)) : Data()
+}
+
+func v1(_ data: Data, _ key: Data, encrypt: Bool) -> Data {
+    let blocks = data.count / 16 * 16
+    let aes = crypt(encrypt ? kCCEncrypt : kCCDecrypt, kCCAlgorithmAES, kCCOptionECBMode, key, data.prefix(blocks))
+    return blocks < data.count ? aes + crypt(kCCEncrypt, kCCAlgorithmRC4, 0, key, data.dropFirst(blocks)) : aes
+}
+
+// From the advertisement: true if the light wants encryption, nil if this one carried no maker data.
+func advertisesEncryption(_ advertisement: [String: Any]) -> Bool? {
+    guard let data = advertisement[CBAdvertisementDataManufacturerDataKey] as? Data else { return nil }
+    let b = [UInt8](data)
+    return b.count >= 3 && b[1] == 0x88 && b[2] == 0xEC && b[0] & 0x40 != 0
+}
+
+// 0 plain, 1 v1, 2 v2. The marker is <format 1 or 2> <version> ...
+func encryptionVersion(marker: Data?, advertised: Bool?) -> Int {
+    let m = [UInt8](marker ?? Data())
+    let fromMarker = m.count >= 2 && (m[0] == 1 || m[0] == 2) ? Int(m[1]) : 0
+    return max(fromMarker, advertised == true ? 1 : 0)
+}
+
+func writeType(_ writer: CBCharacteristic) -> CBCharacteristicWriteType {
+    writer.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
+}
+
+// One connection's encryption: a new one for each connection.
+final class Session {
+    var key: Data?
+    var step: UInt8 = 0  // the handshake step waiting for its answer; 0 when none
+    var stepKey: Data?
+    var then: ((String?) -> Void)?
+
+    // Calls back with nil once packets can go, or with the reason they can't.
+    func begin(_ version: Int, _ peripheral: CBPeripheral, _ writer: CBCharacteristic,
+               _ then: @escaping (String?) -> Void) {
+        switch version {
+        case 0: then(nil)
+        case 1:
+            self.then = then
+            handshake(1, peripheral, writer)
+        default: then("this light uses Govee's newer encryption (v\(version)), which this app can't do yet")
+        }
+    }
+
+    func handshake(_ step: UInt8, _ peripheral: CBPeripheral, _ writer: CBCharacteristic) {
+        self.step = step
+        var body = Data([0xE7, step] + (0..<17).map { _ in UInt8.random(in: 0...255) })
+        body.append(body.reduce(0, ^))
+        peripheral.writeValue(v1(body, sharedKey, encrypt: true), for: writer, type: writeType(writer))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            if let self = self, self.step == step { self.end("the light didn't answer the encryption handshake") }
+        }
+    }
+
+    func end(_ problem: String?) {
+        step = 0
+        let then = self.then
+        self.then = nil
+        then?(problem)
+    }
+
+    // A packet from the light, readable; nil if it was a handshake answer.
+    func receive(_ value: Data, _ peripheral: CBPeripheral, _ writer: CBCharacteristic?) -> Data? {
+        if step != 0 {
+            let plain = [UInt8](v1(value, sharedKey, encrypt: false))
+            guard plain.count == 20, plain[0] == 0xE7, plain[1] == step, plain.reduce(0, ^) == 0 else { return nil }
+            if step == 1, let writer = writer {
+                stepKey = Data(plain[2..<18])
+                handshake(2, peripheral, writer)
+            } else {
+                key = stepKey
+                end(nil)
+            }
+            return nil
+        }
+        return key.map { v1(value, $0, encrypt: false) } ?? value
+    }
+
+    func encode(_ packet: Data) -> Data {
+        key.map { v1(packet, $0, encrypt: true) } ?? packet
+    }
+}
 
 let output: FileHandle = {
     let args = CommandLine.arguments
@@ -64,6 +173,9 @@ final class Link: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     var central: CBCentralManager!
     var light: CBPeripheral?
     var writer: CBCharacteristic?
+    var marker: CBCharacteristic?
+    var advertised: Bool?
+    let session = Session()
     var seen = Set<UUID>()
     var replies = 0
 
@@ -97,10 +209,14 @@ final class Link: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         switch central.state {
         case .poweredOn:
-            if let target = target, let known = central.retrievePeripherals(withIdentifiers: [target]).first {
-                connect(known)
-            } else {
-                central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+            // A send listens for the light first: its advertisement says whether it wants encryption.
+            central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: target != nil])
+            if let target = target {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [self] in
+                    guard light == nil, let known = central.retrievePeripherals(withIdentifiers: [target]).first else { return }
+                    central.stopScan()
+                    connect(known)
+                }
             }
         case .unauthorized:
             finish(3, "Bluetooth isn't allowed for Govee Bluetooth: System Settings > Privacy & Security > Bluetooth")
@@ -123,7 +239,8 @@ final class Link: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
             if let json = try? JSONSerialization.data(withJSONObject: entry) {
                 say(String(decoding: json, as: UTF8.self))
             }
-        } else if peripheral.identifier == target {
+        } else if peripheral.identifier == target, light == nil, let flag = advertisesEncryption(advertisementData) {
+            advertised = flag
             central.stopScan()
             connect(peripheral)
         }
@@ -147,7 +264,7 @@ final class Link: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         guard let found = peripheral.services?.first(where: { $0.uuid == service }) else {
             finish(5, "this light doesn't offer Govee's Bluetooth service")
         }
-        peripheral.discoverCharacteristics([writeChar, notifyChar], for: found)
+        peripheral.discoverCharacteristics([writeChar, notifyChar, markerChar], for: found)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
@@ -156,26 +273,33 @@ final class Link: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
             finish(5, "this light has no Govee command channel")
         }
         self.writer = writer
-        if read, let notify = chars.first(where: { $0.uuid == notifyChar }) {
-            peripheral.setNotifyValue(true, for: notify)  // then writes start in didUpdateNotificationState
+        marker = chars.first { $0.uuid == markerChar }
+        if let notify = chars.first(where: { $0.uuid == notifyChar }) {
+            peripheral.setNotifyValue(true, for: notify)  // replies carry the handshake, so on even without --read
         } else {
-            writeAll(peripheral)
+            secure(peripheral, nil)
         }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic,
                     error: Error?) {
-        writeAll(peripheral)
+        if let marker = marker { peripheral.readValue(for: marker) } else { secure(peripheral, nil) }
+    }
+
+    func secure(_ peripheral: CBPeripheral, _ markerValue: Data?) {
+        guard let writer = writer else { return }
+        session.begin(encryptionVersion(marker: markerValue, advertised: advertised), peripheral, writer) { problem in
+            if let problem = problem { finish(5, problem) }
+            self.writeAll(peripheral)
+        }
     }
 
     func writeAll(_ peripheral: CBPeripheral) {
         guard let writer = writer else { return }
-        let type: CBCharacteristicWriteType = writer.properties.contains(.writeWithoutResponse)
-            ? .withoutResponse : .withResponse
         for (index, packet) in packets.enumerated() {
             // A small gap between packets: Govee lights drop some that arrive back to back.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.06 * Double(index)) {
-                peripheral.writeValue(packet, for: writer, type: type)
+                peripheral.writeValue(self.session.encode(packet), for: writer, type: writeType(writer))
             }
         }
         // Without --read, finish once the last packet has had time to go out. With it, wait for the replies.
@@ -186,8 +310,11 @@ final class Link: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
-        guard let value = characteristic.value else { return }
-        say(value.map { String(format: "%02x", $0) }.joined())
+        if characteristic.uuid == markerChar {
+            secure(peripheral, error == nil ? characteristic.value : nil)
+        } else if let value = characteristic.value, let reply = session.receive(value, peripheral, writer), read {
+            say(reply.map { String(format: "%02x", $0) }.joined())
+        }
     }
 }
 
@@ -202,6 +329,8 @@ final class Connection {
     let peripheral: CBPeripheral
     var writer: CBCharacteristic?
     var notify: CBCharacteristic?
+    var marker: CBCharacteristic?
+    var session = Session()
     var ready = false
     var waiting: [(String?) -> Void] = []  // run once ready (nil) or failed (the reason)
     var lastUsed = Date()
@@ -217,6 +346,9 @@ final class Server: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     var powered = false
     var connections: [UUID: Connection] = [:]
     var heard: [UUID: CBPeripheral] = [:]  // seen while scanning, so they can be connected by id
+    var encrypts: [UUID: Bool] = [:]  // what each light's advertisement said
+    var hearing: [UUID: () -> Void] = [:]  // waiting to hear a light's advertisement
+    var heardWithoutFlag = Set<UUID>()  // heard while waiting, but with no maker data
     var scanning: (until: Date, found: [String], seen: Set<UUID>)?
     var collecting: [String]?  // light replies during a send with --read
     var queue: [([String], ([String]) -> Void)] = []
@@ -354,10 +486,9 @@ final class Server: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
             }
             connection.lastUsed = Date()
             if read { self.collecting = [] }
-            let type: CBCharacteristicWriteType = writer.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
             for (index, packet) in packets.enumerated() {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.05 * Double(index)) {
-                    connection.peripheral.writeValue(packet, for: writer, type: type)
+                    connection.peripheral.writeValue(connection.session.encode(packet), for: writer, type: writeType(writer))
                 }
             }
             let after = 0.05 * Double(packets.count)
@@ -380,16 +511,20 @@ final class Server: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 
     // Connects (or finds the light first) and calls back once it can take commands.
-    func ready(_ id: UUID, _ then: @escaping (String?) -> Void) {
+    func ready(_ id: UUID, listened: Bool = false, _ then: @escaping (String?) -> Void) {
         if let connection = connections[id], connection.ready, connection.peripheral.state == .connected {
             then(nil)
+            return
+        }
+        if encrypts[id] == nil && !listened {  // hear its advertisement first: it says whether the light wants encryption
+            hear(id) { self.ready(id, listened: true, then) }
             return
         }
         let peripheral = connections[id]?.peripheral ?? heard[id] ?? central.retrievePeripherals(withIdentifiers: [id]).first
         guard let found = peripheral else {
             // Not known yet: listen for it briefly.
             startScan(seconds: 4) { _ in
-                if self.heard[id] != nil { self.ready(id, then) } else { then("the light wasn't found") }
+                if self.heard[id] != nil { self.ready(id, listened: true, then) } else { then("the light wasn't found") }
             }
             return
         }
@@ -400,6 +535,23 @@ final class Server: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
             found.delegate = self
             central.connect(found)
         }
+    }
+
+    func hear(_ id: UUID, _ then: @escaping () -> Void) {
+        hearing[id] = then
+        heardWithoutFlag.remove(id)
+        central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            // Heard for 3 s with no maker data: a light that doesn't send it, so plain. Not heard: ask again next time.
+            if self.hearing[id] != nil && self.heardWithoutFlag.contains(id) { self.encrypts[id] = false }
+            self.stopHearing(id)
+        }
+    }
+
+    func stopHearing(_ id: UUID) {
+        guard let then = hearing.removeValue(forKey: id) else { return }
+        if hearing.isEmpty && scanning == nil { central.stopScan() }
+        then()
     }
 
     func settle(_ peripheral: CBPeripheral, _ problem: String?) {
@@ -431,6 +583,12 @@ final class Server: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         let name = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name ?? ""
         guard isGovee(name) else { return }
         heard[peripheral.identifier] = peripheral
+        if let flag = advertisesEncryption(advertisementData) {
+            encrypts[peripheral.identifier] = flag
+            stopHearing(peripheral.identifier)
+        } else if hearing[peripheral.identifier] != nil {
+            heardWithoutFlag.insert(peripheral.identifier)
+        }
         if var scan = scanning, !scan.seen.contains(peripheral.identifier) {
             scan.seen.insert(peripheral.identifier)
             let entry: [String: Any] = ["id": peripheral.identifier.uuidString, "name": name, "rssi": rssi.intValue]
@@ -442,6 +600,7 @@ final class Server: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        connections[peripheral.identifier]?.session = Session()
         peripheral.discoverServices([service])
     }
 
@@ -459,7 +618,7 @@ final class Server: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
             settle(peripheral, "this light doesn't offer Govee's Bluetooth service")
             return
         }
-        peripheral.discoverCharacteristics([writeChar, notifyChar], for: found)
+        peripheral.discoverCharacteristics([writeChar, notifyChar, markerChar], for: found)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
@@ -467,21 +626,39 @@ final class Server: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         let chars = service.characteristics ?? []
         connection.writer = chars.first { $0.uuid == writeChar }
         connection.notify = chars.first { $0.uuid == notifyChar }
-        if let notify = connection.notify {
-            peripheral.setNotifyValue(true, for: notify)  // ready once replies are on
+        connection.marker = chars.first { $0.uuid == markerChar }
+        if connection.writer == nil {
+            settle(peripheral, "this light has no Govee command channel")
+        } else if let notify = connection.notify {
+            peripheral.setNotifyValue(true, for: notify)  // replies carry the handshake
         } else {
-            settle(peripheral, connection.writer == nil ? "this light has no Govee command channel" : nil)
+            secure(connection, nil)
         }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic,
                     error: Error?) {
-        settle(peripheral, connections[peripheral.identifier]?.writer == nil ? "this light has no Govee command channel" : nil)
+        guard let connection = connections[peripheral.identifier] else { return }
+        if let marker = connection.marker { peripheral.readValue(for: marker) } else { secure(connection, nil) }
+    }
+
+    // Ready once the encryption the light wants (if any) is set up.
+    func secure(_ connection: Connection, _ marker: Data?) {
+        guard let writer = connection.writer else { return }
+        let version = encryptionVersion(marker: marker, advertised: encrypts[connection.peripheral.identifier])
+        connection.session.begin(version, connection.peripheral, writer) { problem in
+            self.settle(connection.peripheral, problem)
+        }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
-        guard let value = characteristic.value, collecting != nil else { return }
-        collecting?.append(value.map { String(format: "%02x", $0) }.joined())
+        guard let connection = connections[peripheral.identifier] else { return }
+        if characteristic.uuid == markerChar {
+            secure(connection, error == nil ? characteristic.value : nil)
+        } else if let value = characteristic.value,
+                  let reply = connection.session.receive(value, peripheral, connection.writer), collecting != nil {
+            collecting?.append(reply.map { String(format: "%02x", $0) }.joined())
+        }
     }
 }
 
