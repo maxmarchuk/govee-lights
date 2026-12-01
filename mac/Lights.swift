@@ -1,5 +1,8 @@
 // Lights: a menu bar button for the Govee lights. It talks to the lights hub (Lights Hub.app) on port 8737.
 import AppKit
+import IOKit
+import IOKit.ps
+import IOKit.pwr_mgt
 
 let hub = URL(string: "http://127.0.0.1:8737")!
 let scenes = [("Warm", "warm"), ("Bright", "bright"), ("Dim", "dim"), ("On", "on"), ("Off", "off")]
@@ -31,8 +34,219 @@ final class LightSlider: NSSlider {
     }
 }
 
+// IOKit's power messages (iokit_common_msg), which Swift doesn't import.
+let canSystemSleep: UInt32 = 0xE000_0270
+let systemWillSleep: UInt32 = 0xE000_0280
+let systemHasPoweredOn: UInt32 = 0xE000_0300
+
+// "Follow the dock": docking powers the lights up, undocking powers them down. Docked means a non-Apple Thunderbolt
+// device is attached and the Mac runs on AC power. With the lid closed, an undock sleeps the Mac at once, before
+// the device notices arrive, so sleep checks too and waits (up to 15 s) for the power-down.
+@MainActor
+final class DockWatcher {
+    var enabled = UserDefaults.standard.bool(forKey: "followDock") {
+        didSet {
+            UserDefaults.standard.set(enabled, forKey: "followDock")
+            docked = isDocked()
+        }
+    }
+    var dimWhenLocked = UserDefaults.standard.bool(forKey: "dimWhenLocked") {
+        didSet { UserDefaults.standard.set(dimWhenLocked, forKey: "dimWhenLocked") }
+    }
+    private(set) var docked = false
+    private(set) var dockName: String?
+    private var rootPort: io_connect_t = 0
+    private var iterators: [io_iterator_t] = []
+    private var pending = 0  // power requests to the hub not yet answered
+    private var sleepWaiting: [() -> Void] = []
+    private var check: DispatchWorkItem?
+    private var settleUntil = Date.distantPast  // after a wake, devices come back over a few seconds
+
+    init() {
+        docked = isDocked()
+        let me = Unmanaged.passUnretained(self).toOpaque()
+        if let port = IONotificationPortCreate(kIOMainPortDefault) {
+            CFRunLoopAddSource(CFRunLoopGetMain(), IONotificationPortGetRunLoopSource(port).takeUnretainedValue(),
+                               .defaultMode)
+            for kind in [kIOFirstMatchNotification, kIOTerminatedNotification] {
+                var iterator: io_iterator_t = 0
+                IOServiceAddMatchingNotification(port, kind, IOServiceMatching("IOThunderboltSwitch"), { refcon, iterator in
+                    DockWatcher.drain(iterator)
+                    guard let refcon else { return }
+                    let watcher = Unmanaged<DockWatcher>.fromOpaque(refcon).takeUnretainedValue()
+                    MainActor.assumeIsolated { watcher.changed(after: 0.5) }
+                }, me, &iterator)
+                DockWatcher.drain(iterator)  // the notification arms only once its iterator is emptied
+                iterators.append(iterator)
+            }
+        }
+        var powerPort: IONotificationPortRef?
+        var notifier: io_object_t = 0
+        rootPort = IORegisterForSystemPower(me, &powerPort, { refcon, _, message, argument in
+            guard let refcon else { return }
+            let watcher = Unmanaged<DockWatcher>.fromOpaque(refcon).takeUnretainedValue()
+            let token = Int(bitPattern: argument)
+            MainActor.assumeIsolated { watcher.power(message, token) }
+        }, &notifier)
+        if let powerPort {
+            CFRunLoopAddSource(CFRunLoopGetMain(), IONotificationPortGetRunLoopSource(powerPort).takeUnretainedValue(),
+                               .defaultMode)
+        }
+        if let source = IOPSNotificationCreateRunLoopSource({ context in
+            guard let context else { return }
+            let watcher = Unmanaged<DockWatcher>.fromOpaque(context).takeUnretainedValue()
+            MainActor.assumeIsolated { watcher.changed(after: 0.5) }
+        }, me)?.takeRetainedValue() {
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
+        }
+        let center = DistributedNotificationCenter.default()
+        center.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil,
+                           queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.locked() } }
+        center.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil,
+                           queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.unlocked() } }
+    }
+
+    func isDocked() -> Bool {
+        dockName = DockWatcher.thunderboltDock()
+        return dockName != nil && DockWatcher.onACPower()
+    }
+
+    // A dock acts at once. An undock waits a moment: devices come and go in bursts, and after a wake the dock
+    // takes a few seconds to show again.
+    private func changed(after seconds: Double) {
+        check?.cancel()
+        if !docked && isDocked() {
+            evaluate()
+            return
+        }
+        let item = DispatchWorkItem { [weak self] in MainActor.assumeIsolated { self?.evaluate() } }
+        check = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(seconds, settleUntil.timeIntervalSinceNow), execute: item)
+    }
+
+    private func evaluate() {
+        let now = isDocked()
+        guard now != docked else { return }
+        docked = now
+        NSLog("Lights: %@", now ? "docked (\(dockName ?? "?"))" : "undocked")
+        if enabled {
+            send(now ? "power/up" : "power/down")
+        }
+    }
+
+    // An undock also locks the screen: then the dock is already gone and the power-down acts instead. A lock seen
+    // just after a wake is the one from going to sleep.
+    private func locked() {
+        guard dimWhenLocked else { return }
+        let atDesk = docked && isDocked() && Date() >= settleUntil
+        NSLog("Lights: screen locked%@", atDesk ? "" : " (not docked, or just awake: no dim)")
+        if atDesk {
+            send("away")
+        }
+    }
+
+    private func unlocked() {
+        guard dimWhenLocked else { return }
+        NSLog("Lights: screen unlocked")
+        send("back")
+    }
+
+    private func power(_ message: UInt32, _ token: Int) {
+        switch message {
+        case canSystemSleep:
+            IOAllowPowerChange(rootPort, token)
+        case systemWillSleep:
+            willSleep { IOAllowPowerChange(self.rootPort, token) }
+        case systemHasPoweredOn:
+            settleUntil = Date().addingTimeInterval(5)
+            changed(after: 5)
+        default:
+            break
+        }
+    }
+
+    private func willSleep(_ allow: @escaping () -> Void) {
+        check?.cancel()
+        if docked && !isDocked() {
+            docked = false
+            NSLog("Lights: undocked as the Mac goes to sleep")
+            if enabled {
+                send("power/down")
+            }
+        }
+        guard pending > 0 else {
+            allow()
+            return
+        }
+        sleepWaiting.append(allow)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in MainActor.assumeIsolated { self?.letSleep() } }
+    }
+
+    private func letSleep() {
+        let waiting = sleepWaiting
+        sleepWaiting = []
+        waiting.forEach { $0() }
+    }
+
+    private func send(_ action: String) {
+        pending += 1
+        var request = URLRequest(url: hub.appendingPathComponent("api/\(action)"), timeoutInterval: 20)
+        request.httpMethod = "POST"
+        URLSession.shared.dataTask(with: request) { data, _, _ in
+            let reply = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let text = reply?["text"] as? String ?? "the lights hub didn't answer"
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    NSLog("Lights: %@: %@", action, text)
+                    self.pending -= 1
+                    if self.pending == 0 {
+                        self.letSleep()
+                    }
+                }
+            }
+        }.resume()
+    }
+
+    // The first non-Apple Thunderbolt device: its model name, like "TS3 Plus".
+    private static func thunderboltDock() -> String? {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOThunderboltSwitch"), &iterator)
+                == KERN_SUCCESS else { return nil }
+        defer { IOObjectRelease(iterator) }
+        var found: String?
+        var service = IOIteratorNext(iterator)
+        while service != 0 {
+            if found == nil, let vendor = property(service, "Device Vendor Name"), vendor != "Apple Inc." {
+                found = property(service, "Device Model Name") ?? vendor
+            }
+            IOObjectRelease(service)
+            service = IOIteratorNext(iterator)
+        }
+        return found
+    }
+
+    private static func property(_ service: io_object_t, _ key: String) -> String? {
+        IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String
+    }
+
+    private static func onACPower() -> Bool {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let type = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() else { return false }
+        return (type as String) == kIOPMACPowerKey
+    }
+
+    nonisolated static func drain(_ iterator: io_iterator_t) {
+        var item = IOIteratorNext(iterator)
+        while item != 0 {
+            IOObjectRelease(item)
+            item = IOIteratorNext(iterator)
+        }
+    }
+}
+
 @MainActor
 final class LightsMenu: NSObject, NSMenuDelegate {
+    private let dockWatcher = DockWatcher()
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private var summary = "Asking the lights…"
     private var groups: [String] = []
@@ -106,6 +320,23 @@ final class LightsMenu: NSObject, NSMenuDelegate {
         menu.addItem(follow)
         if followingSpotify && !spotifyNote.isEmpty {
             let note = NSMenuItem(title: spotifyNote, action: nil, keyEquivalent: "")
+            note.isEnabled = false
+            menu.addItem(note)
+        }
+        let dock = NSMenuItem(title: "Follow the Dock", action: #selector(toggleDock), keyEquivalent: "")
+        dock.target = self
+        dock.state = dockWatcher.enabled ? .on : .off
+        dock.toolTip = "Docking powers the lights up; undocking fades them down to a dim glow."
+        menu.addItem(dock)
+        let lock = NSMenuItem(title: "Dim When Locked", action: #selector(toggleLockDim), keyEquivalent: "")
+        lock.target = self
+        lock.state = dockWatcher.dimWhenLocked ? .on : .off
+        lock.toolTip = "While docked, locking the screen fades the lights to the Dim brightness, color kept; "
+            + "unlocking brings them back."
+        menu.addItem(lock)
+        if dockWatcher.enabled || dockWatcher.dimWhenLocked {
+            let note = NSMenuItem(title: dockWatcher.docked ? "Docked: \(dockWatcher.dockName ?? "dock")" : "Not docked",
+                                  action: nil, keyEquivalent: "")
             note.isEnabled = false
             menu.addItem(note)
         }
@@ -281,6 +512,14 @@ final class LightsMenu: NSObject, NSMenuDelegate {
         call(request) { reply in
             self.followingSpotify = reply?["enabled"] as? Bool ?? self.followingSpotify
         }
+    }
+
+    @objc private func toggleDock() {
+        dockWatcher.enabled.toggle()
+    }
+
+    @objc private func toggleLockDim() {
+        dockWatcher.dimWhenLocked.toggle()
     }
 
     // A color, scene or slider from the menu ends following on the hub; mirror that here.

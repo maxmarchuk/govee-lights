@@ -334,6 +334,7 @@ final class Connection {
     var ready = false
     var waiting: [(String?) -> Void] = []  // run once ready (nil) or failed (the reason)
     var lastUsed = Date()
+    var collecting: [String]?  // its replies during a send with --read
 
     init(_ peripheral: CBPeripheral) {
         self.peripheral = peripheral
@@ -347,12 +348,12 @@ final class Server: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     var connections: [UUID: Connection] = [:]
     var heard: [UUID: CBPeripheral] = [:]  // seen while scanning, so they can be connected by id
     var encrypts: [UUID: Bool] = [:]  // what each light's advertisement said
+    var versions: [UUID: Int] = [:]  // the encryption each light used: a failed marker read on a reconnect isn't plain
     var hearing: [UUID: () -> Void] = [:]  // waiting to hear a light's advertisement
     var heardWithoutFlag = Set<UUID>()  // heard while waiting, but with no maker data
     var scanning: (until: Date, found: [String], seen: Set<UUID>)?
-    var collecting: [String]?  // light replies during a send with --read
-    var queue: [([String], ([String]) -> Void)] = []
-    var busy = false
+    var queues: [String: [(args: [String], done: ([String]) -> Void, since: Date)]] = [:]  // by light (or "scan")
+    var busy = Set<String>()
     var lastRequest = Date()
 
     init(path: String) {
@@ -361,9 +362,11 @@ final class Server: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         central = CBCentralManager(delegate: self, queue: nil)
         listen()
         Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in self?.tidy() }
+        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.keepAlive() }
     }
 
-    // A thread accepts connections; each request is handled on the main queue, one at a time.
+    // A thread accepts connections; requests are handled on the main queue, one at a time for each light, so
+    // several lights can take their commands at the same moment.
     func listen() {
         var address = sockaddr_un()
         address.sun_family = sa_family_t(AF_UNIX)
@@ -424,22 +427,32 @@ final class Server: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 
     func enqueue(_ args: [String], _ done: @escaping ([String]) -> Void) {
-        queue.append((args, done))
-        next()
+        let key = args.first == "send" && args.count > 1 ? args[1] : "scan"
+        queues[key, default: []].append((args, done, Date()))
+        next(key)
     }
 
-    func next() {
-        guard !busy, powered || central.state != .unknown, !queue.isEmpty else { return }
-        let (args, done) = queue.removeFirst()
-        busy = true
+    func next(_ key: String) {
+        guard !busy.contains(key), let (args, done, since) = queues[key]?.first else { return }
+        if !powered && central.state != .unauthorized && central.state != .unsupported
+            && Date().timeIntervalSince(since) < 10 {
+            // Off, resetting or not known yet, as for a moment after the Mac wakes: wait for it.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.next(key) }
+            return
+        }
+        queues[key]?.removeFirst()
+        busy.insert(key)
         lastRequest = Date()
         var finished = false
         let finish: ([String]) -> Void = { lines in
             if finished { return }
             finished = true
-            self.busy = false
+            if let problem = lines.first(where: { $0.hasPrefix("error ") }) {
+                NSLog("GoveeBluetooth: %@ %@: %@", args.first ?? "", key, problem)
+            }
+            self.busy.remove(key)
             done(lines)
-            self.next()
+            self.next(key)
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 12) { finish(["error the light didn't answer in time", "exit 5"]) }
         guard powered else {
@@ -485,7 +498,7 @@ final class Server: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
                 return
             }
             connection.lastUsed = Date()
-            if read { self.collecting = [] }
+            if read { connection.collecting = [] }
             for (index, packet) in packets.enumerated() {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.05 * Double(index)) {
                     connection.peripheral.writeValue(connection.session.encode(packet), for: writer, type: writeType(writer))
@@ -496,11 +509,18 @@ final class Server: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
                 DispatchQueue.main.asyncAfter(deadline: .now() + after + 0.05) { done(["exit 0"]) }
                 return
             }
-            // Wait for the replies: two "aa" answers, or about a second at most.
+            // Wait for an "aa" answer to each "aa" question, or about a second at most. No answer at all means the
+            // light can't read this connection's packets: connect again, with a new handshake, for the next try.
+            let asked = packets.filter { $0.first == 0xAA }.count
             func check(_ tries: Int) {
-                let replies = self.collecting ?? []
-                if replies.filter({ $0.hasPrefix("aa") }).count >= 2 || tries == 0 {
-                    self.collecting = nil
+                let replies = connection.collecting ?? []
+                if asked > 0 && replies.isEmpty && tries == 0 {
+                    connection.collecting = nil
+                    NSLog("GoveeBluetooth: %@ didn't answer: connecting again", id.uuidString)
+                    self.central.cancelPeripheralConnection(connection.peripheral)
+                    done(["error the light didn't answer", "exit 5"])
+                } else if replies.filter({ $0.hasPrefix("aa") }).count >= asked || tries == 0 {
+                    connection.collecting = nil
                     done(replies + ["exit 0"])
                 } else {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { check(tries - 1) }
@@ -562,12 +582,20 @@ final class Server: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         waiting.forEach { $0(problem) }
     }
 
-    func tidy() {
-        for connection in connections.values where Date().timeIntervalSince(connection.lastUsed) > 60 {
-            central.cancelPeripheralConnection(connection.peripheral)  // let the Govee app reach it
-            connection.ready = false
+    // An H6076 drops a link that has no command for about 10 s, so a quiet light gets a power question every 4 s.
+    func keepAlive() {
+        let askPower = Data([0xAA, 0x01] + [UInt8](repeating: 0, count: 17) + [0xAB])
+        for connection in connections.values where connection.ready && connection.peripheral.state == .connected
+            && Date().timeIntervalSince(connection.lastUsed) > 4
+            && !busy.contains(connection.peripheral.identifier.uuidString) {
+            guard let writer = connection.writer else { continue }
+            connection.peripheral.writeValue(connection.session.encode(askPower), for: writer, type: writeType(writer))
+            connection.lastUsed = Date()
         }
-        if Date().timeIntervalSince(lastRequest) > 600 && !busy {
+    }
+
+    func tidy() {
+        if connections.isEmpty && Date().timeIntervalSince(lastRequest) > 600 && busy.isEmpty {
             unlink(path)
             exit(0)
         }
@@ -575,7 +603,20 @@ final class Server: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         powered = central.state == .poweredOn
-        next()
+        NSLog("GoveeBluetooth: Bluetooth state %d", central.state.rawValue)
+        if powered {
+            // After Bluetooth was off or reset (as across sleep), the old light objects are void: get them again
+            // and reconnect each light this app held.
+            heard = [:]
+            for peripheral in central.retrievePeripherals(withIdentifiers: Array(connections.keys)) {
+                let connection = Connection(peripheral)
+                connection.waiting = connections[peripheral.identifier]?.waiting ?? []
+                connections[peripheral.identifier] = connection
+                peripheral.delegate = self
+                central.connect(peripheral)
+            }
+        }
+        queues.keys.forEach(next)
     }
 
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
@@ -600,6 +641,7 @@ final class Server: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        NSLog("GoveeBluetooth: %@ connected", peripheral.identifier.uuidString)
         connections[peripheral.identifier]?.session = Session()
         peripheral.discoverServices([service])
     }
@@ -608,9 +650,16 @@ final class Server: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         settle(peripheral, "couldn't connect: \(error?.localizedDescription ?? "no reason given"). Is the Govee app connected to it?")
     }
 
+    // Lights stay connected (see keepAlive), so a command needs no new connection and handshake. A dropped link
+    // connects again at once: the request waits, through sleep or out of range, until the light is back. While this
+    // app holds a light, the Govee phone app can't reach it.
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        NSLog("GoveeBluetooth: %@ disconnected: %@", peripheral.identifier.uuidString, error?.localizedDescription ?? "")
         connections[peripheral.identifier]?.ready = false
         settle(peripheral, "the light disconnected")
+        if powered && connections[peripheral.identifier] != nil {
+            central.connect(peripheral)
+        }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
@@ -645,8 +694,13 @@ final class Server: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     // Ready once the encryption the light wants (if any) is set up.
     func secure(_ connection: Connection, _ marker: Data?) {
         guard let writer = connection.writer else { return }
-        let version = encryptionVersion(marker: marker, advertised: encrypts[connection.peripheral.identifier])
+        let id = connection.peripheral.identifier
+        let version = max(encryptionVersion(marker: marker, advertised: encrypts[id]), versions[id] ?? 0)
+        versions[id] = version
+        NSLog("GoveeBluetooth: %@ encryption v%d (marker %@)", id.uuidString, version,
+              marker.map { $0.map { String(format: "%02x", $0) }.joined() } ?? "not read")
         connection.session.begin(version, connection.peripheral, writer) { problem in
+            if let problem { NSLog("GoveeBluetooth: %@ not ready: %@", id.uuidString, problem) }
             self.settle(connection.peripheral, problem)
         }
     }
@@ -656,8 +710,9 @@ final class Server: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         if characteristic.uuid == markerChar {
             secure(connection, error == nil ? characteristic.value : nil)
         } else if let value = characteristic.value,
-                  let reply = connection.session.receive(value, peripheral, connection.writer), collecting != nil {
-            collecting?.append(reply.map { String(format: "%02x", $0) }.joined())
+                  let reply = connection.session.receive(value, peripheral, connection.writer),
+                  connection.collecting != nil {
+            connection.collecting?.append(reply.map { String(format: "%02x", $0) }.joined())
         }
     }
 }

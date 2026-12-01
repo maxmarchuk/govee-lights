@@ -285,11 +285,22 @@ class Page(Base):
                                 "failed": []}))
         self.assertEqual(json.loads(self.get("/api/lights")[2])["lights"][0]["state"]["colorTemInKelvin"], 2700)
 
+    def test_power_up_and_down_without_segments(self):  # a bulb just goes to the warm and dim presets
+        light = self.light
+        self.assertEqual(self.post("/api/power/up?target=bulbs", b"")[1]["text"], "Powered up 1 light: 1 confirmed.")
+        self.assertEqual((light.state["brightness"], light.state["colorTemInKelvin"]), (10, 2700))
+        self.assertTrue(self.post("/api/power/down", {"target": "bulbs"})[1]["ok"])
+        self.assertEqual((light.state["onOff"], light.state["brightness"]), (1, 1))
+
+    def test_away_and_back_routes(self):  # Bluetooth lights only: a bulb on the network stays as it is
+        self.assertEqual(self.post("/api/away", b"")[1]["text"], "Dimmed 0 lights.")
+        self.assertEqual(self.post("/api/back", b"")[1]["text"], "Brought back 0 lights.")
+
     def test_scenes(self):
         light = self.light
         status, reply = self.post("/api/scene/dim?target=bulbs", b"")
-        self.assertEqual((status, reply["text"]), (200, "On, white 2700K, 15% for 1 light: 1 confirmed."))
-        self.assertEqual((light.state["brightness"], light.state["colorTemInKelvin"]), (15, 2700))
+        self.assertEqual((status, reply["text"]), (200, "On, white 2700K, 1% for 1 light: 1 confirmed."))
+        self.assertEqual((light.state["brightness"], light.state["colorTemInKelvin"]), (1, 2700))
         self.assertTrue(self.post("/api/scene/off", {"target": "bulb 1"})[1]["ok"])
         self.assertEqual(light.state["onOff"], 0)
         self.assertEqual(self.post("/api/scene/disco", b"")[0], 404)
@@ -580,6 +591,15 @@ class Bluetooth(Base):
         warm, cool = govee_ble.kelvin_rgb(2700), govee_ble.kelvin_rgb(6500)
         self.assertGreater(warm[0] - warm[2], cool[0] - cool[2])
 
+    def test_white_leds(self):  # the bytes an H6076 took for its white LEDs on 2026-12-01
+        neutral = govee_ble.packets({"power": True, "kelvin": 4000, "brightness": 30}, "H6076")
+        self.assertEqual([p.hex() for p in neutral[1:]], ["33051501ffffff0fa0ffd5a1ff7f000000000079",
+                                                          govee_ble.packet(0x33, 0x04, 30).hex()])
+        self.assertEqual(govee_ble.white_packet("H6076", 2700)[:14].hex(), "33051501ffffff0a8cffae54ff7f")
+        self.assertEqual(govee_ble.white_packet("H6076", 2000), govee_ble.white_packet("H6076", 2700))  # its range
+        self.assertEqual(govee_ble.white_packet("H6076", 4040), govee_ble.white_packet("H6076", 4000))
+        self.assertEqual(govee_ble.packets({"power": True, "kelvin": 2700})[1][7:10], bytes(3))  # others: RGB mix
+
     def test_names(self):
         self.assertEqual(govee_ble.parse_name("Govee_H617A_0A45"), ("H617A", "0A45"))
         self.assertEqual(govee_ble.parse_name("GVH6008EA45"), ("H6008", "EA45"))
@@ -686,6 +706,125 @@ class Bluetooth(Base):
         device, packets, read = self.sent[-1]
         self.assertEqual((device, read), (self.STRIP, True))
         self.assertEqual([p[:8] for p in packets], ["33010100", "33051501", "33042800"])
+
+    def test_white_leds_over_bluetooth(self):
+        registry = govee_lan._read_registry()
+        registry[self.STRIP]["sku"] = "H6076"
+        govee_lan._write_registry(registry)
+        self.reply = {"onOff": 1, "brightness": 10}
+        govee_lan.set_lights("floor lamp 1", temperature="warm", brightness=10)
+        device, packets, _read = self.sent[-1]
+        self.assertEqual((device, packets[1][:28]), (self.STRIP, "33051501ffffff0a8cffae54ff7f"))
+
+    def test_power_up_and_down_packets(self):  # the sequences approved on an H6076 on 2026-12-01
+        b = govee_ble
+        whole = 0x7F
+        wave = [b.segment_brightness((30, 65, 100)[t - k], 1 << k) for t in range(10) for k in range(7) if 0 <= t - k < 3]
+        end = [b.packet(0x33, 0x04, 10), b.white_packet("H6076", 2700)]
+        from_off = [b.segment_color((0, 0, 0), whole), b.segment_brightness(0, whole), b.segment_color((255, 190, 60), whole),
+                    b.packet(0x33, 0x04, 50), b.packet(0x33, 0x01, 0x01)]
+        self.assertEqual(b.power_up_packets("H6076", False, 2700, 10), from_off + wave + end)
+        self.assertEqual(b.power_up_packets("H6076", True, 2700, 10), [b.packet(0x33, 0x04, 50)] + wave + end)
+        self.assertEqual(b.segment_brightness(30, 1).hex()[:14], "33051502" + "1e0100")
+        down = b.power_down_packets("H6076")
+        self.assertEqual(down[:3], [b.segment_color((255, 190, 60), whole), b.segment_brightness(100, whole),
+                                    b.packet(0x33, 0x04, 50)])
+        self.assertEqual((down[3], down[-1], len(down)), (b.segment_brightness(60, 0x40), b.segment_brightness(10, 1), 24))
+
+    def test_segment_pages(self):  # what an H6076 answered on 2026-12-01, page 2 first
+        records = govee_ble.parse_segments(["aaa50264ffae5464ffae5464ffae54000000006c", "zz",
+                                            "aaa50164ffae5464ffae5464ffae5464ffae540e"])
+        self.assertEqual(records, [(100, (255, 174, 84))] * 7 + [(0, (0, 0, 0))])
+
+    def test_power_up_and_down_over_bluetooth(self):
+        registry = govee_lan._read_registry()
+        registry[self.STRIP]["sku"] = "H6076"
+        govee_lan._write_registry(registry)
+        floor = []
+        patch(self, govee_ble, "state_and_floor", lambda device, sku: (dict(self.reply), bool(floor)))
+        self.reply = {"onOff": 1, "brightness": 10}
+        self.assertEqual(govee_lan.power_lights("floor lamp 1")["text"], "Powered up 1 light: 1 confirmed.")
+        up = [p.hex() for p in govee_ble.power_up_packets("H6076", False, 2700, 10)]
+        self.assertEqual(self.sent, [(self.STRIP, up, True)])  # the sequence and the read-back in one request
+        self.sent.clear()
+        self.reply = {"onOff": 1, "brightness": 50}
+        self.assertEqual(govee_lan.power_lights("floor lamp 1", up=False)["failed"], [])
+        self.assertEqual(self.sent, [(self.STRIP, [p.hex() for p in govee_ble.power_down_packets("H6076")], True)])
+        self.sent.clear()
+        floor.append(True)  # already down: nothing to show
+        govee_lan.power_lights("floor lamp 1", up=False)
+        self.assertEqual(self.sent, [])
+        self.reply = {"onOff": 1, "brightness": 7}  # didn't end at the warm preset
+        self.assertIn("Not confirmed: floor lamp 1", govee_lan.power_lights("floor lamp 1")["text"])
+
+    def test_power_up_tries_again_when_bluetooth_is_waking(self):
+        registry = govee_lan._read_registry()
+        registry[self.STRIP]["sku"] = "H6076"
+        govee_lan._write_registry(registry)
+        patch(self, govee_lan.time, "sleep", lambda seconds: None)
+        answers = [govee_ble.BluetoothError("Bluetooth is off or not allowed"), {"onOff": 1, "brightness": 10}]
+
+        def power_up(device, sku, kelvin, brightness):
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        patch(self, govee_ble, "power_up", power_up)
+        self.assertEqual(govee_lan.power_lights("floor lamp 1")["text"], "Powered up 1 light: 1 confirmed.")
+        answers[:] = [govee_ble.BluetoothError("the light disconnected")] * 2
+        self.assertIn("floor lamp 1 (the light disconnected)", govee_lan.power_lights("floor lamp 1")["text"])
+
+    def test_state_and_floor_in_one_read(self):
+        patch(self, govee_ble, "_run", lambda args, timeout=25: [
+            "aa010100000000000000000000000000000000aa", "aa04320000000000000000000000000000000000",
+            "aaa5010affbe3c0affbe3c0affbe3c0affbe3c00", "aaa5020affbe3c0affbe3c0affbe3c0000000000"])
+        self.assertEqual(govee_ble.state_and_floor("X", "H6076"), ({"onOff": 1, "brightness": 50}, True))
+
+    def test_fade(self):
+        levels = [[p[2] for p in govee_ble.fade_packets(a, b)] for a, b in ((30, 1), (1, 10), (2, 1), (3, 3))]
+        self.assertEqual(levels, [[15, 8, 4, 2, 1], [2, 3, 4, 6, 10], [1], []])
+
+    def test_away_and_back(self):
+        lamp = {"onOff": 1, "brightness": 30}
+
+        def fake_send(device, data, read=False):
+            self.sent.append((device, [p.hex() for p in data], read))
+            lamp.update({"brightness": p[2] for p in data if p[:2] == b"\x33\x04"})
+            return dict(lamp) if read else {}
+        patch(self, govee_ble, "send", fake_send)
+        self.assertEqual(govee_lan.away_lights()["text"], "Dimmed 1 light.")
+        self.assertEqual({device for device, _data, _read in self.sent}, {self.STRIP})  # not the neighbor's
+        self.assertEqual(self.sent[-1][1], [p.hex() for p in govee_ble.fade_packets(30, 1)])
+        self.assertEqual(govee_lan.away_lights()["text"], "Dimmed 0 lights.")  # locked again: still dim
+        self.assertEqual(govee_lan._read_away(), {self.STRIP: 30})
+        self.assertEqual(govee_lan.away_lights(back=True)["text"], "Brought back 1 light.")
+        self.assertEqual((lamp["brightness"], govee_lan._read_away()), (30, {}))
+        self.sent.clear()
+        self.assertEqual(govee_lan.away_lights(back=True)["text"], "Brought back 0 lights.")
+        self.assertEqual(self.sent, [])  # nothing saved: not even asked
+        govee_lan.away_lights()
+        lamp["brightness"] = 20  # changed while away: left as it is
+        govee_lan.away_lights(back=True)
+        self.assertEqual((lamp["brightness"], govee_lan._read_away()), (20, {}))
+        govee_lan.away_lights()
+        govee_lan.power_lights("strip 1")  # a power-up replaces the away look
+        self.assertEqual(govee_lan._read_away(), {})
+        lamp.update(onOff=0, brightness=30)
+        self.assertEqual(govee_lan.away_lights()["text"], "Dimmed 0 lights.")
+        self.assertEqual(govee_lan._read_away(), {})
+
+    def test_away_leaves_a_lamp_at_the_floor(self):
+        registry = govee_lan._read_registry()
+        registry[self.STRIP]["sku"] = "H6076"
+        govee_lan._write_registry(registry)
+        patch(self, govee_ble, "state_and_floor", lambda device, sku: ({"onOff": 1, "brightness": 50}, True))
+        self.assertEqual(govee_lan.away_lights()["text"], "Dimmed 0 lights.")
+        self.assertEqual((self.sent, govee_lan._read_away()), ([], {}))
+
+    def test_power_down_leaves_a_dim_lamp(self):  # the power-down would make it brighter first
+        patch(self, govee_ble, "state_and_floor", lambda device, sku: ({"onOff": 1, "brightness": 1}, False))
+        self.assertEqual(govee_ble.power_down(self.STRIP, "H6076", 1), {"onOff": 1, "brightness": 1})
+        self.assertEqual(self.sent, [])
 
     def test_bluetooth_light_that_does_not_take_it(self):
         self.reply = {"onOff": 0}

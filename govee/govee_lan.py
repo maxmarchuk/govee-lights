@@ -20,6 +20,7 @@ import re
 import socket
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 import threading
 import time
 from dataclasses import dataclass
@@ -70,6 +71,15 @@ COLORS = {
     "magenta": (255, 0, 255), "pink": (255, 50, 140),
 }
 KELVIN_RANGE = (2000, 9000)
+# One-tap looks (the page, the menu bar app, the Shortcuts), as set_lights arguments. The power-up ends in "warm";
+# lights that can't show the power-down go to "dim".
+PRESETS = {
+    "on": {"power": "on"},
+    "off": {"power": "off"},
+    "warm": {"brightness": 10, "temperature": "warm"},
+    "bright": {"brightness": 30, "temperature": "neutral"},
+    "dim": {"brightness": 1, "temperature": "warm"},
+}
 ALL_WORDS = {"", "all", "everything", "lights", "all lights", "every light"}
 
 
@@ -272,7 +282,7 @@ def send(lights: list[Light], change: dict) -> None:
     for light in lights:
         if light.bluetooth:
             try:
-                govee_ble.send(light.device, govee_ble.packets(change))
+                govee_ble.send(light.device, govee_ble.packets(change, light.sku))
             except govee_ble.BluetoothError:
                 pass
     network = [light for light in lights if not light.bluetooth]
@@ -357,20 +367,23 @@ def matches_bluetooth(state: dict, change: dict) -> bool:
 
 
 def _apply_bluetooth(lights: list[Light], change: dict) -> list[tuple[Light, dict]]:
-    """Each Bluetooth light: send, read back, and try once more if it didn't take. Returns the ones that didn't."""
-    failed = []
-    for light in lights:
+    """Each Bluetooth light, all at once: send, read back, and try once more if it didn't take. Returns the ones that
+    didn't."""
+    def one(light: Light) -> dict | None:
         state: dict = {}
         for _attempt in range(2):
             try:
-                state = govee_ble.apply(light.device, change)
+                state = govee_ble.apply(light.device, change, light.sku)
             except govee_ble.BluetoothError:
                 state = {}
             if matches_bluetooth(state, change):
-                break
-        else:
-            failed.append((light, state))
-    return failed
+                return None
+        return state
+
+    if not lights:
+        return []
+    with ThreadPoolExecutor(max_workers=len(lights)) as pool:
+        return [(light, state) for light, state in zip(lights, pool.map(one, lights)) if state is not None]
 
 
 def apply(lights: list[Light], change: dict) -> list[tuple[Light, dict]]:
@@ -757,6 +770,137 @@ def set_lights_result(target="all", power=None, brightness=None, color=None, tem
     return {"text": text, "total": len(lights), "failed": [light.label for light, _state in failed]}
 
 
+def _twice(step):
+    """step()'s state, or {} and why not. A light that didn't answer gets a second try a second later: Bluetooth
+    can still be waking up with the Mac."""
+    problem = ""
+    for attempt in range(2):
+        if attempt:
+            time.sleep(1)
+        try:
+            state = step()
+        except govee_ble.BluetoothError as e:
+            problem = str(e)
+            continue
+        if state:
+            return state, ""
+        problem = "didn't answer"
+    return {}, problem
+
+
+def _away_file() -> str:
+    return os.path.join(os.path.dirname(LIGHTS_FILE), "away.json")
+
+
+def _read_away() -> dict:
+    try:
+        with open(_away_file()) as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def _write_away(saved: dict) -> None:
+    with open(_away_file(), "w") as f:
+        json.dump(saved, f)
+
+
+def power_lights(target="all", up=True) -> dict:
+    """The power-up (ending in the "warm" preset) or the power-down, for each light: lamps in
+    govee_ble.SEGMENT_BRIGHTNESS show it segment by segment; other lights just go to "warm" or "dim"."""
+    lights = resolve(target, known_lights())
+    if not lights:
+        return {"text": NO_LIGHTS, "total": 0, "failed": []}
+    shown = [light for light in lights if light.bluetooth and light.sku in govee_ble.SEGMENT_BRIGHTNESS]
+    warm = parse_change(**PRESETS["warm"])
+    low = PRESETS["dim"]["brightness"]
+
+    def show(light: Light) -> str:
+        """Empty if it took, else why not."""
+        if up:
+            state, problem = _twice(lambda: govee_ble.power_up(light.device, light.sku, warm["kelvin"],
+                                                               warm["brightness"]))
+        else:
+            state, problem = _twice(lambda: govee_ble.power_down(light.device, light.sku, low))
+        took = not up or (state.get("onOff") == 1 and state.get("brightness") == warm["brightness"])
+        return problem or ("" if took else f"reports {describe(state)}")
+
+    saved = _read_away()
+    if any(light.device in saved for light in lights):  # a power-up or power-down replaces the away look
+        _write_away({device: level for device, level in saved.items()
+                     if device not in {light.device for light in lights}})
+    with ThreadPoolExecutor(max_workers=max(1, len(shown))) as pool:  # every lamp at the same moment
+        problems = {light.label: problem for light, problem in zip(shown, pool.map(show, shown)) if problem}
+    failed = [light for light in shown if light.label in problems]
+    others = [light for light in lights if light not in shown]
+    if others:
+        failed += [light for light, _state in apply(others, parse_change(**PRESETS["warm" if up else "dim"]))]
+    count = f"{len(lights)} light" + ("" if len(lights) == 1 else "s")
+    text = f"Powered {'up' if up else 'down'} {count}: {len(lights) - len(failed)} confirmed."
+    if failed:
+        text += " Not confirmed: " + "; ".join(
+            f"{light.label} ({problems[light.label]})" if light.label in problems else light.label
+            for light in failed) + "."
+    return {"text": text, "total": len(lights), "failed": [light.label for light in failed]}
+
+
+def _read_bluetooth(light: Light) -> dict:
+    """Power and brightness, and for a SEGMENT_BRIGHTNESS lamp "floor": whether it rests at the power-down floor."""
+    if light.sku in govee_ble.SEGMENT_BRIGHTNESS:
+        state, floor = govee_ble.state_and_floor(light.device, light.sku)
+        return {**state, "floor": floor} if state else {}
+    return govee_ble.send(light.device, [], read=True)
+
+
+def away_lights(target="all", back=False) -> dict:
+    """Away (the screen locks): each Bluetooth light that is on and brighter than the "dim" preset fades to that
+    brightness, its color kept, and its brightness before is saved. Back: each light still at the "dim"
+    brightness fades back to the saved one. A light changed in between, or powered up or down, stays as it is."""
+    lights = [light for light in resolve(target, known_lights()) if light.bluetooth]
+    low = PRESETS["dim"]["brightness"]
+
+    def step(light: Light) -> tuple[str, int | None, bool]:
+        """Why it didn't take (empty if it did or had nothing to do), the brightness to keep for back, and
+        whether it changed."""
+        before = saved.get(light.device)
+        if back and before is None:
+            return "", None, False
+        state, problem = _twice(lambda: _read_bluetooth(light))
+        if problem:
+            return problem, before, False
+        level = state.get("brightness") or 0
+        if state.get("onOff") != 1 or state.get("floor"):
+            return "", None, False
+        if back:
+            if level != low:
+                return "", None, False
+            start, end, keep = low, before, None
+        elif level <= low:
+            return "", before, False  # already dim: keep what an earlier away saved
+        else:
+            start, end, keep = level, low, level
+        after, problem = _twice(lambda: govee_ble.send(light.device, govee_ble.fade_packets(start, end), read=True))
+        if problem:
+            return problem, before, False
+        if after.get("brightness") != end:
+            return f"reports {describe(after)}", before, False
+        return "", keep, True
+
+    saved = _read_away()
+    with ThreadPoolExecutor(max_workers=max(1, len(lights))) as pool:  # every light at the same moment
+        results = list(pool.map(step, lights))
+    kept = {device: level for device, level in saved.items() if device not in {light.device for light in lights}}
+    kept.update({light.device: keep for light, (_p, keep, _c) in zip(lights, results) if keep is not None})
+    if kept != saved:
+        _write_away(kept)
+    changed = sum(1 for _p, _k, did in results if did)
+    text = f"{'Brought back' if back else 'Dimmed'} {changed} light" + ("" if changed == 1 else "s") + "."
+    problems = [(light.label, problem) for light, (problem, _k, _c) in zip(lights, results) if problem]
+    if problems:
+        text += " Not confirmed: " + "; ".join(f"{label} ({problem})" for label, problem in problems) + "."
+    return {"text": text, "total": len(lights), "failed": [label for label, _problem in problems]}
+
+
 def identify_light(target: str) -> str:
     """Blink one light twice, then leave it on or off as it was."""
     light = _one(target)
@@ -867,6 +1011,12 @@ def main(argv=None) -> int:
     p.add_argument("--temp", dest="temperature", help="warm, soft, neutral, cool, daylight, or kelvin (2000-9000)")
     p = sub.add_parser("blink", help="blink one light twice to see which one it is")
     p.add_argument("target")
+    for name, what in (("power-up", "light up bottom to top, ending in the warm preset"),
+                       ("power-down", "fade top to bottom to a dim glow"),
+                       ("away", 'fade Bluetooth lights to the "dim" brightness, color kept (the screen locks)'),
+                       ("back", "fade them back to the brightness from before away")):
+        p = sub.add_parser(name, help=what)
+        p.add_argument("target", nargs="?", default="all")
     p = sub.add_parser("name", help="give one light a name, and optionally a room")
     p.add_argument("target")
     p.add_argument("name")
@@ -885,6 +1035,10 @@ def main(argv=None) -> int:
             print(set_lights(args.target, args.power, args.brightness, args.color, args.temperature))
         elif args.command == "blink":
             print(identify_light(args.target))
+        elif args.command in ("power-up", "power-down"):
+            print(power_lights(args.target, up=args.command == "power-up")["text"])
+        elif args.command in ("away", "back"):
+            print(away_lights(args.target, back=args.command == "back")["text"])
         elif args.command == "claim":
             print(claim_light(args.target))
         elif args.command == "unclaim":

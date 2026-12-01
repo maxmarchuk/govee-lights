@@ -32,13 +32,7 @@ PORT = int(os.environ.get("LIGHTS_PAGE_PORT", "8737"))
 PAGE = os.path.join(HERE, "lights_page.html")
 LOCK = threading.Lock()  # one conversation with the lights at a time: they all answer on one UDP port
 # One-tap scenes for the page, the menu bar app and the Shortcuts: POST /api/scene/<name>, optional ?target=.
-SCENES = {
-    "on": {"power": "on"},
-    "off": {"power": "off"},
-    "warm": {"temperature": "warm"},
-    "bright": {"brightness": 100, "temperature": "neutral"},
-    "dim": {"brightness": 15, "temperature": "warm"},
-}
+SCENES = govee_lan.PRESETS
 FOLLOW_FILE = os.path.join(govee_lan.DATA_DIR, "follow-spotify.json")
 MANUAL = {"/api/set", "/api/govee-scene", "/api/tool/set_lights", "/api/tool/start_scene"}  # these end following
 
@@ -324,7 +318,7 @@ class Handler(BaseHTTPRequestHandler):
         target = body.get("target") or parse_qs(query).get("target", ["all"])[0]
         if path == "/api/spotify":
             return self._json(200, {"ok": True, **FOLLOWER.set(bool(body.get("enabled")))})
-        if path in MANUAL or path.startswith("/api/scene/"):
+        if path in MANUAL or path.startswith(("/api/scene/", "/api/power/")):
             FOLLOWER.set(False)  # a look picked by hand wins: stop following so they don't fight
         if path == "/api/set":
             def action():
@@ -337,6 +331,12 @@ class Handler(BaseHTTPRequestHandler):
 
             def action():
                 return govee_lan.set_lights_result(target, **scene)
+        elif path in ("/api/power/up", "/api/power/down"):
+            def action():
+                return govee_lan.power_lights(target, up=path.endswith("/up"))
+        elif path in ("/api/away", "/api/back"):
+            def action():
+                return govee_lan.away_lights(target, back=path == "/api/back")
         elif path == "/api/blink":
             def action():
                 return {"text": govee_lan.identify_light(str(body.get("target") or "")), "failed": []}

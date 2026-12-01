@@ -57,13 +57,16 @@ python3 govee/govee_lan.py claim 6159     # now "floor lamp 1"
 python3 govee/govee_lan.py unclaim "floor lamp 1"
 ```
 
-- Power, brightness, color and scenes. White temperature is sent as the nearest RGB color.
+- Power, brightness, color and scenes. The H6076 makes whites with its white LEDs; other lights get the nearest RGB
+  color.
 - Power and brightness are read back to confirm a change; color can't be.
-- Range is the Mac's Bluetooth range. The Bluetooth app stays running and connected between commands, so a change
-  takes a fraction of a second (the very first one, which starts it, takes a few). It lets go of a light after a
-  minute without commands, so the Govee phone app can reach it, and quits after ten quiet minutes.
-- A light takes one Bluetooth connection at a time: while the Govee app on a phone is connected to it, commands
-  from the Mac can't get in.
+- Range is the Mac's Bluetooth range. The Bluetooth app stays running and holds each light it has used, so a change
+  takes a fraction of a second (the very first one, which starts it, takes a few). It asks each quiet light for its
+  power every 4 s, because an H6076 drops a link that has no command for about 10 s. After a dropped link or sleep,
+  it connects again at once. A light that gives no answer gets a new connection and one more try. Several lights
+  take their commands at the same moment. Log: `~/Library/Logs/govee-lights-bluetooth.log`.
+- A light takes one Bluetooth connection at a time: while the Mac holds it, the Govee phone app can't reach it, and
+  while the phone app is connected, commands from the Mac can't get in.
 - Wi-Fi lights advertise over Bluetooth too. Ones already reached over the network are skipped.
 - Newer models (the H6076 floor lamp, the H6022 table lamp) take only encrypted commands and ignore plain ones. The
   Bluetooth app sets up Govee's "v1" encryption on each connection when the light asks for it. Lights on Govee's
@@ -71,6 +74,34 @@ python3 govee/govee_lan.py unclaim "floor lamp 1"
 
 Packet format: see `govee/govee_ble.py`; encryption: `mac/GoveeBluetooth.swift`. Tested on an H617A and an H6076;
 other Bluetooth models may need a different color command (send a PR).
+
+## Power up, power down, and the dock
+
+```bash
+python3 govee/govee_lan.py power-up      # bottom to top in about 1.5 s, ending in the Warm preset
+python3 govee/govee_lan.py power-down    # top to bottom, to a dim glow
+python3 govee/govee_lan.py away          # fade to the Dim brightness, color kept
+python3 govee/govee_lan.py back          # fade back to the brightness from before away
+```
+
+- On an H6076 the lamp lights segment by segment (`SEGMENT_BRIGHTNESS` in `govee/govee_ble.py`); other lights just
+  go to Warm or Dim. All lamps run at the same moment.
+- Segment brightness works only in RGB mode, so the animation runs in an RGB warm (`ffbe3c` at 50%) that matches
+  native 2700 K at 10%, and switches to native white at the end.
+- "Down" is a dim glow, not off: any packet, even a brightness change, turns an off lamp on, so an off lamp can't be
+  given its settings back. A lamp that is off stays off, and so does a lamp at the Dim brightness or less: the
+  power-down would first make it brighter.
+- `away` and `back` change only brightness, over a fraction of a second, on Bluetooth lights. `back` acts only on a
+  light still at the Dim brightness; a power-up or power-down cancels it.
+- Hub: `POST /api/power/up`, `POST /api/power/down`, `POST /api/away`, `POST /api/back` (optional `?target=`).
+
+**Follow the Dock** (menu bar): docking powers the lights up, undocking powers them down. Docked means a non-Apple
+Thunderbolt device (a dock) is attached and the Mac is on AC power. With the lid closed, an undock puts the Mac to
+sleep at once; sleep waits (up to 15 s) for the power-down. Plugging in wakes the Mac for a moment, and the lights
+power up then, without a key press. The menu app logs each step to the hub log.
+
+**Dim When Locked** (menu bar): while docked, locking the screen runs `away`, and unlocking runs `back`. An undock
+locks the screen too; then the dock is already gone and the power-down acts instead.
 
 ## Follow Spotify
 
@@ -101,7 +132,7 @@ and lights that are off are left alone. The switch survives restarts.
   without prompting.
 - **Govee Bluetooth** carries commands to Bluetooth-only lights (see above).
 - **Lights** is the menu bar app: presets, brightness and temperature sliders, colors and Govee scenes, per kind
-  and per room.
+  and per room, and **Follow the Dock** (see above).
 
 Restart the hub after editing the Python: `launchctl kickstart -k gui/$(id -u)/local.govee-lights.hub`.
 Log: `~/Library/Logs/govee-lights-hub.log`.
