@@ -1,5 +1,9 @@
 # govee-lights
 
+Forked from [StopBanning/govee-lights](https://github.com/StopBanning/govee-lights) (MIT), which built the LAN
+control, menu bar app, phone page, MCP server and first Bluetooth support. This fork adds encrypted Bluetooth lights
+(the H6076 floor lamp) and local workspace automations: power-up and power-down with the dock, and Dim When Locked.
+
 Control Govee lights from a Mac over the LAN, without the Govee app: a menu bar app, a phone web page, Shortcuts,
 a CLI, and an MCP server for Claude, Codex and other agents.
 
