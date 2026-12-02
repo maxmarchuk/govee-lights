@@ -188,16 +188,31 @@ final class DockWatcher {
         waiting.forEach { $0() }
     }
 
-    private func send(_ action: String) {
+    // A lamp that a power-up or power-down missed gets one more try 5 s later, while the dock state still matches:
+    // after a wake, Bluetooth can take a few seconds to settle.
+    private func send(_ action: String, target: String? = nil) {
         pending += 1
-        var request = URLRequest(url: hub.appendingPathComponent("api/\(action)"), timeoutInterval: 20)
+        var url = URLComponents(url: hub.appendingPathComponent("api/\(action)"), resolvingAgainstBaseURL: false)!
+        if let target {
+            url.queryItems = [URLQueryItem(name: "target", value: target)]
+        }
+        var request = URLRequest(url: url.url!, timeoutInterval: 20)
         request.httpMethod = "POST"
         URLSession.shared.dataTask(with: request) { data, _, _ in
             let reply = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
             let text = reply?["text"] as? String ?? "the lights hub didn't answer"
+            let failed = reply?["failed"] as? [String] ?? []
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     NSLog("Lights: %@: %@", action, text)
+                    if target == nil && action.hasPrefix("power/") && !failed.isEmpty {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+                            MainActor.assumeIsolated {
+                                guard self.docked == (action == "power/up") else { return }
+                                self.send(action, target: failed.joined(separator: ","))
+                            }
+                        }
+                    }
                     self.pending -= 1
                     if self.pending == 0 {
                         self.letSleep()

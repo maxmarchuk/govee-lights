@@ -98,7 +98,8 @@ python3 govee/govee_lan.py back          # fade back to the brightness from befo
 **Follow the Dock** (menu bar): docking powers the lights up, undocking powers them down. Docked means a non-Apple
 Thunderbolt device (a dock) is attached and the Mac is on AC power. With the lid closed, an undock puts the Mac to
 sleep at once; sleep waits (up to 15 s) for the power-down. Plugging in wakes the Mac for a moment, and the lights
-power up then, without a key press. The menu app logs each step to the hub log.
+power up then, without a key press. A lamp that a power-up or power-down misses gets one more try 5 s later. The
+menu app logs each step to the hub log.
 
 **Dim When Locked** (menu bar): while docked, locking the screen runs `away`, and unlocking runs `back`. An undock
 locks the screen too; then the dock is already gone and the power-down acts instead.
