@@ -269,6 +269,8 @@ final class LightsMenu: NSObject, NSMenuDelegate {
     private var symbol = "lightbulb"
     private var commonScenes: [String] = []  // Govee scenes every kind of light has
     private var sceneCategories: [String: [(name: String, scenes: [String])]] = [:]  // each kind's, in Govee's groups
+    private var customScenes: [(id: String, name: String)] = []  // the hub's own animated looks
+    private var runningEffect: String?
     private var pickerLights = "all"  // which lights the color picker is choosing for
     private var pickerTimer: Timer?
     private var followingSpotify = false  // the hub's "Follow Spotify" switch
@@ -301,7 +303,7 @@ final class LightsMenu: NSObject, NSMenuDelegate {
             menu.addItem(slider)
         }
         menu.addItem(colorItem(target: "all"))
-        if !commonScenes.isEmpty {
+        if !commonScenes.isEmpty || !customScenes.isEmpty {
             menu.addItem(goveeScenesItem(target: "all"))
         }
         if !groups.isEmpty {
@@ -318,7 +320,7 @@ final class LightsMenu: NSObject, NSMenuDelegate {
                 submenu.addItem(slider)
             }
             submenu.addItem(colorItem(target: group))
-            if !commonScenes.isEmpty {
+            if !commonScenes.isEmpty || !customScenes.isEmpty {
                 submenu.addItem(goveeScenesItem(target: group))
             }
             parent.submenu = submenu
@@ -455,6 +457,21 @@ final class LightsMenu: NSObject, NSMenuDelegate {
     private func goveeScenesItem(target: String) -> NSMenuItem {
         let parent = NSMenuItem(title: "Govee Scenes", action: nil, keyEquivalent: "")
         let submenu = NSMenu()
+        if !customScenes.isEmpty {
+            let header = NSMenuItem(title: "Custom", action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            submenu.addItem(header)
+            for effect in customScenes {
+                let item = NSMenuItem(title: effect.name, action: #selector(runEffect(_:)), keyEquivalent: "")
+                item.target = self
+                item.state = runningEffect == effect.id ? .on : .off
+                item.representedObject = [effect.id, target]
+                submenu.addItem(item)
+            }
+            if !commonScenes.isEmpty {
+                submenu.addItem(.separator())
+            }
+        }
         if let own = sceneCategories[target] {
             for category in own {
                 submenu.addItem(categoryItem(category.name, category.scenes, target: target))
@@ -511,6 +528,14 @@ final class LightsMenu: NSObject, NSMenuDelegate {
         var request = URLRequest(url: parts.url!, timeoutInterval: 20)
         request.httpMethod = "POST"
         perform(request)
+    }
+
+    // The running effect, picked again, stops.
+    @objc private func runEffect(_ sender: NSMenuItem) {
+        guard let pick = sender.representedObject as? [String], pick.count == 2 else { return }
+        let stop = runningEffect == pick[0]
+        runningEffect = stop ? nil : pick[0]
+        postJSON("api/effect/\(stop ? "stop" : pick[0])", ["target": pick[1]], timeout: 30)
     }
 
     @objc private func runGoveeScene(_ sender: NSMenuItem) {
@@ -610,6 +635,7 @@ final class LightsMenu: NSObject, NSMenuDelegate {
                 self.show()
                 return
             }
+            self.runningEffect = reply["effect"] as? String
             let states = lights.map { $0["state"] as? [String: Any] }
             let on = states.filter { $0?["onOff"] as? Int == 1 }.count
             let silent = states.filter { $0 == nil }.count
@@ -643,6 +669,10 @@ final class LightsMenu: NSObject, NSMenuDelegate {
 
     private func refreshScenes() {
         call(URLRequest(url: hub.appendingPathComponent("api/scenes"), timeoutInterval: 30)) { reply in
+            self.customScenes = (reply?["custom"] as? [[String: Any]] ?? []).compactMap { entry in
+                guard let id = entry["id"] as? String, let name = entry["name"] as? String else { return nil }
+                return (id: id, name: name)
+            }
             guard let common = reply?["common"] as? [String] else { return }
             var categories: [String: [(name: String, scenes: [String])]] = [:]
             for (kind, list) in reply?["categories"] as? [String: [[String: Any]]] ?? [:] {

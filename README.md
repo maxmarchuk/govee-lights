@@ -108,6 +108,19 @@ menu app logs each step to the hub log.
 **Dim When Locked** (menu bar): while docked, locking the screen runs `away`, and unlocking runs `back`. An undock
 locks the screen too; then the dock is already gone and the power-down acts instead.
 
+## Effects
+
+Animated looks for lamps like the H6076, whose segments each take a color and a brightness: **Snowfall** (white
+flakes fall through a warm base) and **Christmas Twinkle** (green, red and warm white bands that twinkle). Pick one
+in the menu bar under Govee Scenes > Custom; pick it again to stop it.
+
+- The hub runs the animation over Bluetooth while the Mac is awake. A lamp takes about 8 updates a second, so the
+  looks move slowly on purpose.
+- Any other look (a preset, a color, a Govee scene, power, the dock) stops the effect. The brightness slider and
+  Dim When Locked only dim it.
+- Hub: `POST /api/effect/<id>` (optional `?target=`), `POST /api/effect/stop`; `GET /api/lights` names the running
+  one. Add your own in `govee/effects.py`.
+
 ## Follow Spotify
 
 While Spotify plays on the Mac, the lights that are on take the colors of the current song's album art, and change

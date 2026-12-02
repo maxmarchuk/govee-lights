@@ -22,6 +22,7 @@ from urllib.parse import parse_qs
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import effects  # noqa: E402
 import govee_ble  # noqa: E402
 import govee_lan  # noqa: E402
 import govee_mcp  # noqa: E402
@@ -191,6 +192,7 @@ class Follower:
 
 FOLLOWER = Follower()
 govee_mcp.FOLLOWER = FOLLOWER  # so the chat tools follow_spotify and spotify_status reach it
+EFFECTS = effects.Runner()
 MANIFEST = {
     "name": "Lights", "short_name": "Lights", "start_url": "/", "display": "standalone",
     "background_color": "#1c1a21", "theme_color": "#1c1a21",
@@ -284,15 +286,16 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/lights":
             try:
                 with LOCK:
-                    self._json(200, lights_data(rescan="rescan=1" in query))
+                    self._json(200, {**lights_data(rescan="rescan=1" in query), "effect": EFFECTS.running})
             except govee_lan.GoveeError as e:
                 self._json(503, {"error": str(e)})
         elif path == "/api/scenes":
             try:
                 with LOCK:
-                    self._json(200, govee_scenes.scene_lists(parse_qs(query).get("target", ["all"])[0]))
+                    lists = govee_scenes.scene_lists(parse_qs(query).get("target", ["all"])[0])
+                self._json(200, {**lists, "custom": EFFECTS.list()})
             except govee_lan.GoveeError as e:
-                self._json(503, {"error": str(e)})
+                self._json(503, {"error": str(e), "custom": EFFECTS.list()})
         elif path == "/api/govee-key":
             self._json(200, {"saved": bool(govee_scenes.cloud_key())})  # never the key itself
         elif path == "/api/spotify":
@@ -317,9 +320,14 @@ class Handler(BaseHTTPRequestHandler):
         path, _, query = self.path.partition("?")
         target = body.get("target") or parse_qs(query).get("target", ["all"])[0]
         if path == "/api/spotify":
+            if body.get("enabled"):
+                EFFECTS.stop()
             return self._json(200, {"ok": True, **FOLLOWER.set(bool(body.get("enabled")))})
-        if path in MANUAL or path.startswith(("/api/scene/", "/api/power/")):
+        if path in MANUAL or path.startswith(("/api/scene/", "/api/power/", "/api/effect/")):
             FOLLOWER.set(False)  # a look picked by hand wins: stop following so they don't fight
+            brightness_only = path == "/api/set" and not any(body.get(k) for k in ("power", "color", "temperature"))
+            if not brightness_only:  # the brightness slider dims a running effect; anything else replaces it
+                EFFECTS.stop()
         if path == "/api/set":
             def action():
                 return govee_lan.set_lights_result(target, body.get("power"), body.get("brightness"),
@@ -334,6 +342,16 @@ class Handler(BaseHTTPRequestHandler):
         elif path in ("/api/power/up", "/api/power/down"):
             def action():
                 return govee_lan.power_lights(target, up=path.endswith("/up"))
+        elif path == "/api/effect/stop":
+            def action():
+                return {"text": "Stopped the effect.", "failed": []}  # stopped above, with any other change
+        elif path.startswith("/api/effect/"):
+            key = path[len("/api/effect/"):]
+            if key not in effects.EFFECTS:
+                return self._json(404, {"ok": False, "text": "No such effect. Try: " + ", ".join(effects.EFFECTS)})
+
+            def action():
+                return EFFECTS.start(key, govee_lan.resolve(target, govee_lan.known_lights()))
         elif path in ("/api/away", "/api/back"):
             def action():
                 return govee_lan.away_lights(target, back=path == "/api/back")

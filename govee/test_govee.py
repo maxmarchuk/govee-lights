@@ -16,6 +16,7 @@ import urllib.error
 import urllib.request
 from unittest import mock
 
+import effects
 import govee_ble
 import govee_lan
 import govee_mcp
@@ -292,6 +293,24 @@ class Page(Base):
         self.assertTrue(self.post("/api/power/down", {"target": "bulbs"})[1]["ok"])
         self.assertEqual((light.state["onOff"], light.state["brightness"]), (1, 1))
 
+    def test_effect_routes(self):  # a network bulb can't show an effect: it needs a segment lamp
+        status, reply = self.post("/api/effect/snowfall", b"")
+        self.assertEqual((status, reply["ok"]), (200, True))
+        self.assertIn("None of these lights can show Snowfall", reply["text"])
+        self.assertEqual(self.post("/api/effect/disco", b"")[0], 404)
+        self.assertIn({"id": "snowfall", "name": "Snowfall"}, json.loads(self.get("/api/scenes")[2])["custom"])
+
+    def test_other_looks_stop_an_effect(self):
+        runner = mock.Mock(running=None)
+        patch(self, lights_page, "EFFECTS", runner)
+        self.post("/api/set", {"target": "bulbs", "brightness": 40})  # the slider dims a running effect
+        self.post("/api/away", b"")  # and so does the lock
+        runner.stop.assert_not_called()
+        self.post("/api/scene/warm?target=bulbs", b"")
+        self.assertEqual(runner.stop.call_count, 1)
+        self.post("/api/set", {"target": "bulbs", "temperature": "warm"})
+        self.assertEqual(runner.stop.call_count, 2)
+
     def test_away_and_back_routes(self):  # Bluetooth lights only: a bulb on the network stays as it is
         self.assertEqual(self.post("/api/away", b"")[1]["text"], "Dimmed 0 lights.")
         self.assertEqual(self.post("/api/back", b"")[1]["text"], "Brought back 0 lights.")
@@ -332,7 +351,9 @@ class Page(Base):
         self.assertEqual(json.loads(self.get("/api/scenes")[2]),
                          {"common": ["Fire", "Rainbow"], "kinds": {"bulbs": ["Fire", "Rainbow"]},
                           "categories": {"bulbs": [{"name": "Natural", "scenes": ["Rainbow", "Fire"]}]},
-                          "need_key": ["bulbs"], "key_saved": False})
+                          "need_key": ["bulbs"], "key_saved": False,
+                      "custom": [{"id": "snowfall", "name": "Snowfall"},
+                                 {"id": "christmas-twinkle", "name": "Christmas Twinkle"}]})
 
     def test_key_is_saved_but_never_sent_back(self):
         govee_scenes._http_json.side_effect = None
@@ -780,6 +801,29 @@ class Bluetooth(Base):
             "aaa5010affbe3c0affbe3c0affbe3c0affbe3c00", "aaa5020affbe3c0affbe3c0affbe3c0000000000"])
         self.assertEqual(govee_ble.state_and_floor("X", "H6076"), ({"onOff": 1, "brightness": 50}, True))
 
+    def test_effect_runs_until_stopped(self):
+        registry = govee_lan._read_registry()
+        registry[self.STRIP]["sku"] = "H6076"
+        govee_lan._write_registry(registry)
+        runner = effects.Runner()
+        self.reply = {"onOff": 1, "brightness": 30}
+        self.assertEqual(runner.start("christmas-twinkle", govee_lan.known_lights())["text"],
+                         "Christmas Twinkle on 1 lamp.")  # not the neighbor's lamp
+        self.assertEqual(self.sent[0][0], self.STRIP)
+        self.assertTrue(self.sent[0][2])  # the setup is read back
+        self.assertEqual(runner.running, "christmas-twinkle")
+        time.sleep(0.8)
+        self.assertTrue(runner.stop())
+        self.assertEqual(runner.running, None)
+        self.assertGreater(len(self.sent), 2)  # twinkles went out between
+        self.assertEqual(self.sent[-1], (self.STRIP, [govee_ble.segment_brightness(100, 0x7F).hex()], False))
+        self.assertFalse(runner.stop())
+
+    def test_effect_needs_a_segment_lamp(self):
+        text = effects.Runner().start("snowfall", govee_lan.known_lights())["text"]
+        self.assertIn("None of these lights can show Snowfall", text)
+        self.assertEqual(self.sent, [])
+
     def test_fade(self):
         levels = [[p[2] for p in govee_ble.fade_packets(a, b)] for a, b in ((30, 1), (1, 10), (2, 1), (3, 3))]
         self.assertEqual(levels, [[15, 8, 4, 2, 1], [2, 3, 4, 6, 10], [1], []])
@@ -992,6 +1036,37 @@ class SlowAndMovedLights(Base):
         self.assertIn("Scan (0 s): 1 answered", report)
         self.assertIn("State of H6008 at 127.0.0.1: answered in", report)
         self.assertIn('"onOff": 0', report)
+
+
+class Effects(unittest.TestCase):
+    def test_snowfall(self):
+        import random
+        snow = effects.Snow(7, random.Random(1))
+        white, base = (255, 255, 255), snow.base
+        self.assertEqual(snow.setup()[1], govee_ble.segment_color(base, 0x7F))
+        snow.next_start = 0
+        self.assertEqual(snow.frame(1)[0], [govee_ble.segment_color(white, 0x40)])  # a flake at the top
+        snow.next_start = float("inf")
+        self.assertEqual(snow.frame(2)[0], [govee_ble.segment_color(white, 0x20),
+                                            govee_ble.segment_color(snow.trail[1], 0x40)])  # falling, a trail above
+        for now in range(3, 12):
+            snow.frame(now)
+        self.assertEqual((snow.flakes, snow.shown), ([], [base] * 7))  # fallen through, the base back
+        self.assertEqual(snow.frame(12)[0], [])
+
+    def test_twinkle(self):
+        import random
+        twinkle = effects.Twinkle(7, random.Random(1))
+        colors = [p[4:7].hex() + f"/{p[12]:02x}" for p in twinkle.setup()[1:4]]
+        self.assertEqual(colors, ["1e8c00/07", "e60800/18", "ffd7aa/60"])  # green, red, white, bottom to top
+        twinkle.next_start = 0
+        first = twinkle.frame(1)[0]
+        segment = first[0][5].bit_length() - 1
+        twinkle.next_start = float("inf")
+        levels = [first[0][4]] + [twinkle.frame(n)[0][0][4] for n in range(2, 7)]
+        self.assertEqual(levels, [71, 45, 35, 51, 74, 100])  # one dip and back
+        self.assertEqual(twinkle.frame(8), ([], 0.5))
+        self.assertIn(segment, range(7))
 
 
 class Segments(unittest.TestCase):
